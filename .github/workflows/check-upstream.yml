@@ -13,16 +13,23 @@ permissions:
 jobs:
   check-upstream:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       app_updated: ${{ steps.check.outputs.app_updated }}
       caddy_updated: ${{ steps.check.outputs.caddy_updated }}
       php_updated: ${{ steps.check.outputs.php_updated }}
       new_app_tag: ${{ steps.check.outputs.new_app_tag }}
+      target_ref: ${{ steps.check.outputs.target_ref }}
+      linkstack_tag: ${{ steps.check.outputs.linkstack_tag }}
+      caddy_version: ${{ steps.check.outputs.caddy_version }}
+      php_version: ${{ steps.check.outputs.php_version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          fetch-tags: true
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Check Upstream LinkStack, Caddy & PHP
@@ -44,12 +51,17 @@ jobs:
 
           CADDY_UPDATED="false"
           if [ -n "$LATEST_CADDY" ] && [ "$LATEST_CADDY" != "null" ] && [ "$LATEST_CADDY" != "$CURRENT_CADDY" ]; then
-            echo "New Caddy release detected: $LATEST_CADDY"
-            echo "$LATEST_CADDY" > .caddy-version
-            git add .caddy-version
-            git commit -m "ci(caddy): bump upstream Caddy to $LATEST_CADDY"
-            git push origin main
-            CADDY_UPDATED="true"
+            CLEAN_CADDY="${LATEST_CADDY#v}"
+            if curl -fsI "https://hub.docker.com/v2/repositories/library/caddy/tags/${CLEAN_CADDY}-alpine" >/dev/null; then
+              echo "New Caddy release detected and Docker Hub base image is ready: $LATEST_CADDY"
+              echo "$LATEST_CADDY" > .caddy-version
+              git add .caddy-version
+              git commit -m "ci(caddy): bump upstream Caddy to $LATEST_CADDY"
+              git push origin main
+              CADDY_UPDATED="true"
+            else
+              echo "New Caddy release $LATEST_CADDY detected, but Docker Hub tag caddy:${CLEAN_CADDY}-alpine is not ready yet. Will retry next run."
+            fi
           fi
 
           # 2. Check PHP 8.4 Base Image (php:8.4-fpm-alpine on Docker Hub)
@@ -99,14 +111,94 @@ jobs:
             fi
           fi
 
+          TARGET_REF=""
+          if [ "$CADDY_UPDATED" = "true" ] || [ "$PHP_UPDATED" = "true" ] || [ "$APP_UPDATED" = "true" ]; then
+            TARGET_REF=$(git rev-parse HEAD)
+          fi
+          EFFECTIVE_CADDY=$(cat .caddy-version | tr -d '[:space:]')
+          EFFECTIVE_PHP=$(cat .php-version | tr -d '[:space:]')
+          EFFECTIVE_LS_VER=$(grep 'ARG LINKSTACK_VERSION=' Dockerfile | cut -d= -f2 | tr -d '[:space:]')
+          EFFECTIVE_LS_TAG="v${EFFECTIVE_LS_VER#v}"
+
           echo "caddy_updated=$CADDY_UPDATED" >> "$GITHUB_OUTPUT"
           echo "php_updated=$PHP_UPDATED" >> "$GITHUB_OUTPUT"
           echo "app_updated=$APP_UPDATED" >> "$GITHUB_OUTPUT"
           echo "new_app_tag=$NEW_APP_TAG" >> "$GITHUB_OUTPUT"
+          echo "target_ref=$TARGET_REF" >> "$GITHUB_OUTPUT"
+          echo "linkstack_tag=$EFFECTIVE_LS_TAG" >> "$GITHUB_OUTPUT"
+          echo "caddy_version=$EFFECTIVE_CADDY" >> "$GITHUB_OUTPUT"
+          echo "php_version=$EFFECTIVE_PHP" >> "$GITHUB_OUTPUT"
 
   build-and-publish:
     needs: check-upstream
     if: needs.check-upstream.outputs.app_updated == 'true' || needs.check-upstream.outputs.caddy_updated == 'true' || needs.check-upstream.outputs.php_updated == 'true'
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/docker-publish.yml
     with:
       target_tag: ${{ needs.check-upstream.outputs.new_app_tag }}
+      target_ref: ${{ needs.check-upstream.outputs.target_ref }}
+
+  create-release:
+    needs: [check-upstream, build-and-publish]
+    if: needs.build-and-publish.result == 'success' && (needs.check-upstream.outputs.app_updated == 'true' || needs.check-upstream.outputs.caddy_updated == 'true' || needs.check-upstream.outputs.php_updated == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      LINKSTACK_TAG: ${{ needs.check-upstream.outputs.linkstack_tag }}
+      PHP_VER: ${{ needs.check-upstream.outputs.php_version }}
+      CADDY_VER: ${{ needs.check-upstream.outputs.caddy_version }}
+    steps:
+      - name: Create or update GitHub Release
+        run: |
+          python3 - << 'PYEOF'
+          import os, re
+
+          ls_tag = os.environ["LINKSTACK_TAG"]
+          php_ver = os.environ["PHP_VER"]
+          caddy_ver = os.environ["CADDY_VER"]
+          clean_ls = ls_tag.lstrip("v")
+
+          m = re.match(r"^(\d+\.\d+)\.\d+$", clean_ls)
+          major_minor = m.group(1) if m else ""
+
+          pull_lines = [
+              f"docker pull ghcr.io/homelessavatar/linkstack-caddy:{clean_ls}",
+              f"docker pull ghcr.io/homelessavatar/linkstack-caddy:{ls_tag}",
+          ]
+          if major_minor:
+              pull_lines.append(f"docker pull ghcr.io/homelessavatar/linkstack-caddy:{major_minor}")
+          pull_lines.extend([
+              "docker pull ghcr.io/homelessavatar/linkstack-caddy:php8.4",
+              "docker pull ghcr.io/homelessavatar/linkstack-caddy:latest",
+          ])
+
+          notes = "\n".join([
+              "Automated multi-architecture (`linux/amd64`, `linux/arm64`) LinkStack image powered by Alpine Linux, PHP-FPM, and Caddy v2.",
+              "",
+              "## Included Versions",
+              f"- **LinkStack:** [{ls_tag}](https://github.com/LinkStackOrg/LinkStack/releases/tag/{ls_tag})",
+              f"- **PHP:** `{php_ver}-fpm-alpine`",
+              f"- **Caddy:** [{caddy_ver}](https://github.com/caddyserver/caddy/releases/tag/{caddy_ver})",
+              "",
+              "## Docker Pull",
+              "```bash",
+              *pull_lines,
+              "```",
+              "",
+          ])
+
+          with open("/tmp/release-notes.md", "w", encoding="utf-8") as f:
+              f.write(notes)
+          PYEOF
+
+          TITLE="LinkStack ${LINKSTACK_TAG} (PHP ${PHP_VER}, Caddy ${CADDY_VER})"
+          if gh release view "${LINKSTACK_TAG}" -R "${REPO}" >/dev/null 2>&1; then
+            gh release edit "${LINKSTACK_TAG}" -R "${REPO}" --title "${TITLE}" --notes-file /tmp/release-notes.md
+          else
+            gh release create "${LINKSTACK_TAG}" -R "${REPO}" --title "${TITLE}" --notes-file /tmp/release-notes.md --latest
+          fi
