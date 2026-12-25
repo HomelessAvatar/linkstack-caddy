@@ -19,7 +19,7 @@ FROM php:${PHP_VERSION}-fpm-alpine
 LABEL org.opencontainers.image.title="LinkStack Caddy"
 LABEL org.opencontainers.image.description="Ultra-lightweight, high-performance LinkStack link-in-bio image powered by Alpine Linux, PHP 8.4-FPM, and Caddy v2 with HTTP/3 support."
 LABEL org.opencontainers.image.source="https://github.com/HomelessAvatar/linkstack-caddy"
-LABEL org.opencontainers.image.licenses="GPL-3.0-or-later"
+LABEL org.opencontainers.image.licenses="AGPL-3.0"
 
 # Install runtime & build dependencies for PHP extensions
 RUN apk add --no-cache \

@@ -71,4 +71,7 @@ links.example.com {
 
 ## 📄 License
 
-MIT License. LinkStack itself is licensed under GPL-3.0.
+Licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) © [HomelessAvatar](https://github.com/HomelessAvatar).
+
+- [LinkStack](https://github.com/LinkStackOrg/LinkStack) — AGPL-3.0 (since v4.0.0)
+- [Caddy](https://github.com/caddyserver/caddy) — Apache-2.0
